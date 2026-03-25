@@ -1,0 +1,270 @@
+---
+title: "Your Report"
+output:
+  pdf_document:
+    latex_engine: xelatex
+---
+```{r}
+library(dplyr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+library(tibble)
+library(purrr)
+library(randomForest)
+
+```
+
+Preprocess
+```{r}
+df <- read_csv("sales-data-fixed.csv")
+
+remove_outliers <- function(x) {
+  q1 <- quantile(x, 0.25, na.rm = TRUE)
+  q3 <- quantile(x, 0.75, na.rm = TRUE)
+  iqr <- q3 - q1
+  x >= (q1 - 1.5 * iqr) & x <= (q3 + 1.5 * iqr)
+}
+
+ 
+
+df <- df %>%
+  filter(
+    remove_outliers(temperature),
+    remove_outliers(distance_to_store),
+    remove_outliers(sales),
+    sales > 0
+  )
+```
+
+
+Combine Data
+```{r}
+# Read Data
+past_data <- df
+broken_data <- read_csv("broken-labels-6.csv")
+
+# Combining
+df_raw <- left_join(past_data, broken_data, by = "location_id")
+
+# Club_activity_rate
+club_activity_rate <- df_raw |>
+  group_by(location_id) |>
+  summarise(club_activity_rate = mean(club_activity_day), .groups = "drop")
+
+# Unique
+df <- df_raw |>
+  arrange(location_id, date) |>
+  group_by(location_id) |>
+  slice(1) |>
+  ungroup() |>
+  left_join(club_activity_rate, by = "location_id")
+```
+
+```{r}
+# Continuous SS
+numeric_summary <- df |> 
+  group_by(broken) |>
+  summarise(
+    avg_temp = mean(temperature),
+    avg_humidity = mean(humidity),
+    prop_weekend = mean(weekend),
+    avg_club_activity_rate = mean(club_activity_rate),
+    prop_indoor = mean(indoor),
+    avg_distance = mean(distance_to_store),
+    .groups = "drop"
+  )
+
+# Categorical SS
+building_summary <- df |> 
+  count(broken, building_type) |> 
+  group_by(broken) |> 
+  mutate(prop = n / sum(n)) |> 
+  ungroup() |> 
+  select(broken, building_type, prop) |> 
+  pivot_wider(
+    names_from = building_type,
+    values_from = prop,
+    names_prefix = "prop_"
+  )
+
+# COmbine
+summary <- left_join(numeric_summary, building_summary, by = "broken")
+summary
+
+```
+Latex:
+
+
+1-2
+```{r}
+# building_type, indoor
+df |> 
+  mutate(indoor = factor(indoor, labels = c("Outdoor", "Indoor")),
+         broken = factor(broken)) |>
+  select(broken, building_type, indoor) |>
+  pivot_longer(cols = c(building_type, indoor), names_to = "feature", values_to = "category") |>
+  count(broken, feature, category) |>
+  group_by(broken, feature) |>
+  mutate(prop = n / sum(n)) |>
+  ggplot(aes(x = category, y = prop, fill = broken)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ feature, scales = "free_x") +
+  scale_fill_manual(values = c("gray70", "firebrick")) +
+  labs(title = "Categorical Features", x = NULL, y = "Proportion", fill = "Broken") +
+  theme_minimal(base_size = 14)
+
+# distance_to_store, club_activity_rate
+df |> 
+  pivot_longer(cols = c(distance_to_store, club_activity_rate), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = value, fill = factor(broken))) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~ variable, scales = "free", labeller = as_labeller(c(
+    distance_to_store = "Distance to Store",
+    club_activity_rate = "Club Activity Rate"
+  ))) +
+  scale_fill_manual(values = c("gray70", "firebrick")) +
+  labs(title = "Continuous Features", x = NULL, y = "Density", fill = "Broken") +
+  theme_minimal(base_size = 14)
+```
+
+2-1 Preprocessing
+```{r}
+library(caret)
+library(ranger)
+library(pROC)
+
+
+df_model <- df |>
+  mutate(broken = factor(broken))
+
+# Formula
+formula <- broken ~  weekend + club_activity_rate +
+  building_type + indoor + distance_to_store
+
+# Train Test Split
+set.seed(666)
+train_index <- createDataPartition(df_model$broken, p = 0.8, list = FALSE)
+train_data <- df_model[train_index, ]
+test_data <- df_model[-train_index, ]
+
+```
+
+```{r}
+
+logit_model <- glm(
+  broken ~ weekend + club_activity_rate +
+    building_type + indoor + distance_to_store,
+  data = train_data,
+  family = "binomial"
+)
+
+coef_table <- summary(logit_model)$coefficients |>
+  as.data.frame() |>
+  rownames_to_column("variable") |>
+  rename(
+    estimate = Estimate,
+    std_error = `Std. Error`,
+    z_value = `z value`,
+    p_value = `Pr(>|z|)`
+  )
+coef_table
+```
+2-3
+```{r}
+camera_cost <- 2000
+damage_cost <- 10000
+threshold <- camera_cost / damage_cost
+
+test_data$logit_prob <- predict(logit_model, test_data, type = "response")
+
+test_data <- test_data |>
+  mutate(
+    logit_pred = ifelse(logit_prob > 0.5, 1, 0),
+  )
+
+conf_logit <- confusionMatrix(factor(test_data$logit_pred),
+                              factor(test_data$broken),
+                              positive = "1")
+
+# AUC
+roc_logit <- roc(test_data$broken, test_data$logit_prob)
+
+cat("Logistic Regression\n")
+print(conf_logit)
+cat("\nAUC (Logistic):", round(auc(roc_logit), 3), "\n\n")
+```
+RF Set up
+```{r}
+library(randomForest)
+
+set.seed(666)
+rf_model <- randomForest::randomForest(
+  formula,
+  data = train_data,
+  ntree = 10000,
+  importance = TRUE
+)
+
+```
+2-1 RF
+```{r}
+importance_df <- as.data.frame(rf_model$importance) |>
+  rownames_to_column("variable") |>
+  arrange(desc(MeanDecreaseGini))
+
+importance_df
+
+```
+
+```{r}
+library(caret)
+
+rf_pred_prob <- predict(rf_model, newdata = test_data, type = "prob")[, "1"]
+
+test_data$rf_pred <- ifelse(rf_pred_prob > 0.5, "1", "0")
+
+test_data$broken <- factor(test_data$broken, levels = c("0", "1"))
+test_data$rf_pred <- factor(test_data$rf_pred, levels = c("0", "1"))
+
+conf_rf <- confusionMatrix(test_data$rf_pred, test_data$broken, positive = "1")
+print(conf_rf)
+```
+
+
+ROC curve
+```{r}
+library(pROC)
+
+rf_prob <- predict(rf_model, newdata = test_data, type = "prob")[, 2]
+
+roc_rf <- roc(test_data$broken, rf_prob)
+
+
+roc_df_logit <- data.frame(
+  fpr = rev(1 - roc_logit$specificities),
+  tpr = rev(roc_logit$sensitivities),
+  model = "Logistic Regression"
+)
+
+roc_df_rf <- data.frame(
+  fpr = rev(1 - roc_rf$specificities),
+  tpr = rev(roc_rf$sensitivities),
+  model = "Random Forest"
+)
+
+roc_df_all <- rbind(roc_df_logit, roc_df_rf)
+
+ggplot(roc_df_all, aes(x = fpr, y = tpr, color = model)) +
+  geom_line(size = 1.2) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+  labs(
+    title = "ROC Curve: Logistic Regression vs Random Forest",
+    x = "False Positive Rate",
+    y = "True Positive Rate",
+    caption = sprintf("AUC (Logit) = %.3f | AUC (RF) = %.3f",
+                      auc(roc_logit), auc(roc_rf))
+  ) +
+  scale_color_manual(values = c("Logistic Regression" = "blue", "Random Forest" = "darkgreen")) +
+  theme_minimal(base_size = 14)
+```
